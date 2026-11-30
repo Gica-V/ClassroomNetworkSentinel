@@ -1,1 +1,731 @@
+DEFINE TFT_CS = 8, TFT_DC = 17, TFT_RST = 18, TFT_MOSI = 16, TFT_SCLK = 15, TFT_MISO = -1
+DEFINE RF_PIN = 1, BUZZER_PIN = 5, LED_PIN = 6, BTN_MODE_PIN = 7, BTN_THRESH_PIN = 4
 
+DEFINE CYBER_BLACK = 0x0000, CYBER_PANEL = 0x0841, CYBER_GRID = 0x2104, CYBER_CYAN = 0x07FF
+DEFINE CYBER_WHITE = 0xFFFF, CYBER_ALERT = 0xF800, CYBER_MUTED = 0x528A, CYBER_ORANGE = 0xFD20
+
+CREATE hspi AS HSPI SPI BUS
+CREATE tft AS ILI9341 DISPLAY ON hspi WITH TFT_DC, TFT_CS, TFT_RST
+
+SET screenWidth = 240
+SET screenHeight = 320
+
+SET lastSensorMicros = 0
+SET sensorIntervalMicros = 500
+
+SET lastDisplayMicros = 0
+SET displayIntervalMicros = 20000
+
+SET uiMode = 0
+SET latchingToggleState = 0
+
+SET modeBtnState = HIGH
+SET lastModeReading = HIGH
+SET modeDebounceTime = 0
+
+SET threshBtnState = HIGH
+SET lastThreshReading = HIGH
+SET threshDebounceTime = 0
+SET threshPressStartTime = 0
+SET debounceDelay = 40
+SET longPressThreshold = 600
+
+SET comboPressStartTime = 0
+SET comboHandled = FALSE
+SET comboHoldThreshold = 1000
+
+SET burstCounter = 0
+SET requiredBursts = 2
+SET burstThreshold = 1.125
+
+SET alertTriggerMicros = 0
+SET alertDurationMicros = 3000000
+SET alertActiveState = FALSE
+
+SET peakLowestVoltage = 3.3
+SET lastRenderedAlertState = FALSE
+SET lastDrawnBarWidth = -1
+SET totalSpikeCount = 0
+SET spikeCountIncremented = FALSE
+
+SET scopeWidth = 180
+CREATE scopeHistory AS ARRAY OF SIZE scopeWidth OF FLOAT
+SET scopeIndex = 0
+
+SET lastAudioClickMillis = 0
+
+SET detectedMacCount = 0
+SET lastDetectedRssi = -999
+SET targetRssiThreshold = -48
+
+DECLARE FUNCTION wifiPacketCallback(packetBuffer, packetType)
+
+FUNCTION setup()
+  START SERIAL AT 230400 BAUD
+  WAIT 200 MILLISECONDS
+
+  SET BUZZER_PIN MODE TO OUTPUT
+  SET LED_PIN MODE TO OUTPUT
+  SET BTN_MODE_PIN MODE TO INPUT_PULLUP
+  SET BTN_THRESH_PIN MODE TO INPUT_PULLUP
+
+  WRITE LOW TO BUZZER_PIN
+  WRITE LOW TO LED_PIN
+
+  SET ADC ATTENUATION TO 11 dB
+
+  FOR i = 0 TO scopeWidth - 1
+    SET scopeHistory[i] = 3.3
+  END FOR
+
+  INITIALIZE hspi WITH TFT_SCLK, TFT_MISO, TFT_MOSI, TFT_CS
+  INITIALIZE tft
+  SET tft ROTATION TO 0
+  FILL tft SCREEN WITH CYBER_BLACK
+
+  SET WIFI MODE TO STATION
+  DISCONNECT WIFI
+  ENABLE WIFI PROMISCUOUS MODE
+  REGISTER wifiPacketCallback AS WIFI PROMISCUOUS RECEIVE CALLBACK
+
+  CALL runStartupAnimation()
+  CALL drawDashboardLayout()
+END FUNCTION
+
+FUNCTION wifiPacketCallback(packetBuffer, packetType)
+  IF uiMode IS NOT 4 THEN
+    RETURN
+  END IF
+
+  CAST packetBuffer TO wifiPacket
+  SET rssi = packet.rx_ctrl.rssi
+
+  IF rssi >= targetRssiThreshold THEN
+    SET lastDetectedRssi = rssi
+    INCREMENT detectedMacCount BY 1
+    SET alertTriggerMicros = CURRENT MICROS()
+    SET alertActiveState = TRUE
+  END IF
+END FUNCTION
+
+FUNCTION loop()
+  SET currentMicros = CURRENT MICROS()
+  SET currentMillis = CURRENT MILLIS()
+  SET voltage = 0.0
+  SET rawAdc = 0
+
+  SET modeReading = DIGITAL READ(BTN_MODE_PIN)
+  SET threshReading = DIGITAL READ(BTN_THRESH_PIN)
+
+  IF modeReading == LOW AND threshReading == LOW THEN
+    IF comboPressStartTime == 0 THEN
+      SET comboPressStartTime = currentMillis
+      SET comboHandled = FALSE
+    ELSE IF NOT comboHandled AND (currentMillis - comboPressStartTime >= comboHoldThreshold) THEN
+      SET requiredBursts = (requiredBursts MOD 5) + 1
+      SET comboHandled = TRUE
+
+      FILL tft SCREEN WITH CYBER_BLACK
+      CALL drawHudFrame(FALSE)
+      FILL ROUND RECT ON tft AT (20, 110) SIZE (200, 100) RADIUS 6 COLOR CYBER_PANEL
+      SET tft TEXT COLOR TO CYBER_ORANGE WITH BACKGROUND CYBER_PANEL
+      SET tft TEXT SIZE TO 2
+      SET tft CURSOR TO (40, 128)
+      PRINT "BURST FILTER" ON tft
+      SET tft TEXT COLOR TO CYBER_WHITE WITH BACKGROUND CYBER_PANEL
+      SET tft TEXT SIZE TO 3
+      SET tft CURSOR TO (80, 160)
+      PRINT "-> " ON tft
+      PRINT requiredBursts ON tft
+      WAIT 900 MILLISECONDS
+
+      FILL tft SCREEN WITH CYBER_BLACK
+      CALL drawDashboardLayout()
+      SET lastRenderedAlertState = NOT alertActiveState
+      SET lastDrawnBarWidth = -1
+    END IF
+    SET lastModeReading = modeReading
+    SET lastThreshReading = threshReading
+  ELSE
+    SET comboPressStartTime = 0
+    SET comboHandled = FALSE
+
+    IF modeReading != lastModeReading THEN
+      SET modeDebounceTime = currentMillis
+    END IF
+    IF (currentMillis - modeDebounceTime) > debounceDelay THEN
+      IF modeReading != modeBtnState THEN
+        SET modeBtnState = modeReading
+        IF modeBtnState == LOW THEN
+          SET latchingToggleState = (latchingToggleState + 1) MOD 5
+          SET uiMode = latchingToggleState
+
+          FILL tft SCREEN WITH CYBER_BLACK
+          CALL drawDashboardLayout()
+          SET lastRenderedAlertState = NOT alertActiveState
+          SET lastDrawnBarWidth = -1
+        END IF
+      END IF
+    END IF
+    SET lastModeReading = modeReading
+
+    IF threshReading != lastThreshReading THEN
+      SET threshDebounceTime = currentMillis
+    END IF
+    IF (currentMillis - threshDebounceTime) > debounceDelay THEN
+      IF threshReading != threshBtnState THEN
+        SET threshBtnState = threshReading
+
+        IF threshBtnState == LOW THEN
+          SET threshPressStartTime = currentMillis
+        ELSE
+          SET pressDuration = currentMillis - threshPressStartTime
+
+          IF pressDuration < longPressThreshold THEN
+            INCREMENT burstThreshold BY 0.025
+            IF burstThreshold > 2.500 THEN
+              SET burstThreshold = 0.800
+            END IF
+          ELSE
+            DECREMENT burstThreshold BY 0.100
+            IF burstThreshold < 0.800 THEN
+              SET burstThreshold = 2.500
+            END IF
+          END IF
+
+          SET totalSpikeCount = 0
+          SET peakLowestVoltage = 3.3
+
+          FILL tft SCREEN WITH CYBER_BLACK
+          CALL drawDashboardLayout()
+          SET lastRenderedAlertState = NOT alertActiveState
+          SET lastDrawnBarWidth = -1
+        END IF
+      END IF
+    END IF
+    SET lastThreshReading = threshReading
+  END IF
+
+  IF uiMode != 4 AND (currentMicros - lastSensorMicros >= sensorIntervalMicros) THEN
+    SET lastSensorMicros = currentMicros
+
+    SET rawAdc = ANALOG READ(RF_PIN)
+    SET voltage = rawAdc * (3.3 / 4095.0)
+
+    SET burstConfirmed = CALL updateBurstCounter(voltage)
+    CALL manageAlertTimer(burstConfirmed, currentMicros)
+
+    IF alertActiveState THEN
+      IF NOT spikeCountIncremented THEN
+        INCREMENT totalSpikeCount BY 1
+        SET spikeCountIncremented = TRUE
+      END IF
+    ELSE
+      SET spikeCountIncremented = FALSE
+    END IF
+
+    IF voltage <= burstThreshold THEN
+      IF voltage < peakLowestVoltage THEN
+        SET peakLowestVoltage = voltage
+      END IF
+    ELSE IF NOT alertActiveState THEN
+      SET peakLowestVoltage = 3.3
+    END IF
+  ELSE IF uiMode == 4 THEN
+    CALL manageAlertTimer(FALSE, currentMicros)
+  END IF
+
+  IF uiMode == 3 THEN
+    CALL handleAudioClicker(voltage, currentMillis)
+  ELSE
+    CALL updateAlertPeripherals(currentMillis)
+  END IF
+
+  IF (currentMicros - lastDisplayMicros >= displayIntervalMicros) THEN
+    SET lastDisplayMicros = currentMicros
+
+    IF uiMode != 4 THEN
+      SET rawAdc = ANALOG READ(RF_PIN)
+      SET voltage = rawAdc * (3.3 / 4095.0)
+
+      SET scopeHistory[scopeIndex] = voltage
+      SET scopeIndex = (scopeIndex + 1) MOD scopeWidth
+
+      IF voltage >= 0.0 AND voltage <= 3.3 THEN
+        CALL updateDashboardUI(rawAdc, voltage)
+      END IF
+    ELSE
+      CALL updateDashboardUI(0, 0.0)
+    END IF
+  END IF
+END FUNCTION
+
+FUNCTION updateBurstCounter(voltage)
+  IF voltage <= burstThreshold THEN
+    INCREMENT burstCounter BY 1
+    IF burstCounter > requiredBursts THEN
+      SET burstCounter = requiredBursts
+    END IF
+  ELSE
+    IF burstCounter > 0 THEN
+      DECREMENT burstCounter BY 1
+    END IF
+  END IF
+  RETURN (burstCounter >= requiredBursts)
+END FUNCTION
+
+FUNCTION manageAlertTimer(burstConfirmed, currentMicros)
+  IF burstConfirmed THEN
+    SET alertTriggerMicros = currentMicros
+    SET alertActiveState = TRUE
+  END IF
+
+  IF alertActiveState AND (currentMicros - alertTriggerMicros >= alertDurationMicros) THEN
+    SET alertActiveState = FALSE
+  END IF
+END FUNCTION
+
+FUNCTION updateAlertPeripherals(currentMillis)
+  IF alertActiveState THEN
+    WRITE HIGH TO LED_PIN
+
+    STATIC SET buzzerTimer = 0
+    STATIC SET buzzerOn = FALSE
+
+    IF NOT buzzerOn AND (currentMillis - buzzerTimer >= 1200) THEN
+      SET buzzerTimer = currentMillis
+      WRITE HIGH TO BUZZER_PIN
+      SET buzzerOn = TRUE
+    ELSE IF buzzerOn AND (currentMillis - buzzerTimer >= 100) THEN
+      WRITE LOW TO BUZZER_PIN
+      SET buzzerOn = FALSE
+    END IF
+  ELSE
+    WRITE LOW TO LED_PIN
+    WRITE LOW TO BUZZER_PIN
+  END IF
+END FUNCTION
+
+FUNCTION handleAudioClicker(voltage, currentMillis)
+  SET signalDelta = 3.3 - voltage
+  IF signalDelta < 0.0 THEN
+    SET signalDelta = 0.0
+  END IF
+
+  SET clickInterval = 450
+  IF voltage <= burstThreshold THEN
+    SET clickInterval = 15
+    WRITE HIGH TO LED_PIN
+  ELSE
+    WRITE LOW TO LED_PIN
+    SET clickInterval = CAST_TO_UNSIGNED_LONG(450 - (signalDelta * 180.0))
+    IF clickInterval < 25 THEN
+      SET clickInterval = 25
+    END IF
+    IF clickInterval > 500 THEN
+      SET clickInterval = 500
+    END IF
+  END IF
+
+  IF (currentMillis - lastAudioClickMillis) >= clickInterval THEN
+    SET lastAudioClickMillis = currentMillis
+    WRITE HIGH TO BUZZER_PIN
+    WAIT 600 MICROSECONDS
+    WRITE LOW TO BUZZER_PIN
+  END IF
+END FUNCTION
+
+FUNCTION runStartupAnimation()
+  FILL tft SCREEN WITH CYBER_BLACK
+
+  SET tft TEXT COLOR TO CYBER_CYAN WITH BACKGROUND CYBER_BLACK
+  SET tft TEXT SIZE TO 3
+  SET tft CURSOR TO (45, 95)
+  PRINT "SENTINEL" ON tft
+
+  SET tft TEXT SIZE TO 1
+  SET tft TEXT COLOR TO CYBER_MUTED WITH BACKGROUND CYBER_BLACK
+  SET tft CURSOR TO (75, 135)
+  PRINT "INITIALIZING..." ON tft
+
+  SET startAnim = CURRENT MILLIS()
+  SET phase = 0.0
+
+  WHILE (CURRENT MILLIS() - startAnim) < 1200
+    FILL RECT ON tft AT (16, 170) SIZE (208, 60) COLOR CYBER_BLACK
+    DRAW RECT ON tft AT (16, 170) SIZE (208, 60) COLOR CYBER_PANEL
+
+    FOR x = 18 TO 221
+      SET y1 = 200 + CAST_TO_INT(18.0 * SIN((x + phase) * 0.08))
+      SET y2 = 200 + CAST_TO_INT(18.0 * SIN((x + 1 + phase) * 0.08))
+      DRAW LINE ON tft FROM (x, y1) TO (x + 1, y2) COLOR CYBER_CYAN
+    END FOR
+
+    INCREMENT phase BY 0.4
+    WAIT 15 MILLISECONDS
+  END WHILE
+
+  FILL tft SCREEN WITH CYBER_BLACK
+END FUNCTION
+
+FUNCTION drawHudFrame(alert)
+  IF alert THEN
+    SET frameColor = CYBER_ALERT
+    SET reticleColor = CYBER_ALERT
+  ELSE
+    SET frameColor = CYBER_MUTED
+    SET reticleColor = CYBER_CYAN
+  END IF
+
+  DRAW RECT ON tft AT (4, 4) SIZE (screenWidth - 8, screenHeight - 8) COLOR frameColor
+  DRAW RECT ON tft AT (6, 6) SIZE (screenWidth - 12, screenHeight - 12) COLOR CYBER_GRID
+
+  DRAW HORIZONTAL LINE ON tft AT (4, 4) LENGTH 12 COLOR reticleColor
+  DRAW VERTICAL LINE ON tft AT (4, 4) LENGTH 12 COLOR reticleColor
+
+  DRAW HORIZONTAL LINE ON tft AT (screenWidth - 16, 4) LENGTH 12 COLOR reticleColor
+  DRAW VERTICAL LINE ON tft AT (screenWidth - 5, 4) LENGTH 12 COLOR reticleColor
+
+  DRAW HORIZONTAL LINE ON tft AT (4, screenHeight - 5) LENGTH 12 COLOR reticleColor
+  DRAW VERTICAL LINE ON tft AT (4, screenHeight - 16) LENGTH 12 COLOR reticleColor
+
+  DRAW HORIZONTAL LINE ON tft AT (screenWidth - 16, screenHeight - 5) LENGTH 12 COLOR reticleColor
+  DRAW VERTICAL LINE ON tft AT (screenWidth - 5, screenHeight - 16) LENGTH 12 COLOR reticleColor
+END FUNCTION
+
+FUNCTION drawDashboardLayout()
+  CALL drawHudFrame(alertActiveState)
+
+  FILL ROUND RECT ON tft AT (10, 10) SIZE (screenWidth - 20, 26) RADIUS 3 COLOR CYBER_PANEL
+  SET tft TEXT COLOR TO CYBER_CYAN
+  SET tft TEXT SIZE TO 1
+  SET tft CURSOR TO (16, 19)
+
+  IF uiMode == 0 THEN
+    PRINT "SENTINEL // [STANDARD]" ON tft
+  ELSE IF uiMode == 1 THEN
+    PRINT "SENTINEL // [ENGINEERING]" ON tft
+  ELSE IF uiMode == 2 THEN
+    PRINT "SENTINEL // [SPECTRUM SCOPE]" ON tft
+  ELSE IF uiMode == 3 THEN
+    PRINT "SENTINEL // [PULSE CLICKER]" ON tft
+  ELSE
+    PRINT "SENTINEL // [WIFI PROXIMITY]" ON tft
+  END IF
+
+  DRAW HORIZONTAL LINE ON tft AT (10, 40) LENGTH (screenWidth - 20) COLOR CYBER_MUTED
+
+  IF uiMode == 0 THEN
+    DRAW ROUND RECT ON tft AT (12, 48) SIZE (216, 70) RADIUS 4 COLOR CYBER_PANEL
+    SET tft TEXT COLOR TO CYBER_CYAN
+    SET tft TEXT SIZE TO 1
+    SET tft CURSOR TO (20, 58)
+    PRINT "RF POWER LEVEL" ON tft
+
+    SET threshX = 20 + CAST_TO_INT((burstThreshold / 3.3) * 200.0)
+    IF threshX > 218 THEN
+      SET threshX = 218
+    END IF
+    FILL RECT ON tft AT (threshX - 1, 78) SIZE (3, 32) COLOR CYBER_ORANGE
+
+    DRAW ROUND RECT ON tft AT (12, 126) SIZE (216, 78) RADIUS 4 COLOR CYBER_PANEL
+    SET tft TEXT COLOR TO CYBER_MUTED
+    SET tft CURSOR TO (20, 136)
+    PRINT "LIVE SENSOR VOLTAGE" ON tft
+
+    DRAW ROUND RECT ON tft AT (12, 212) SIZE (216, 48) RADIUS 4 COLOR CYBER_PANEL
+    SET tft TEXT COLOR TO CYBER_MUTED
+    SET tft CURSOR TO (20, 220)
+    PRINT "STATUS MATRIX" ON tft
+  ELSE IF uiMode == 1 THEN
+    DRAW ROUND RECT ON tft AT (12, 48) SIZE (screenWidth - 24, 64) RADIUS 4 COLOR CYBER_PANEL
+    DRAW ROUND RECT ON tft AT (12, 116) SIZE (screenWidth - 24, 64) RADIUS 4 COLOR CYBER_PANEL
+    DRAW ROUND RECT ON tft AT (12, 184) SIZE (screenWidth - 24, 80) RADIUS 4 COLOR CYBER_PANEL
+
+    SET tft TEXT COLOR TO CYBER_MUTED
+    SET tft CURSOR TO (20, 56)
+    PRINT "LIVE VOLTAGE (V):" ON tft
+
+    SET tft CURSOR TO (20, 124)
+    PRINT "PEAK DROP HOLD (V):" ON tft
+
+    SET tft CURSOR TO (20, 192)
+    PRINT "ACTIVE THRESHOLD & FILTER:" ON tft
+
+    SET tft TEXT COLOR TO CYBER_CYAN
+    SET tft CURSOR TO (14, 292)
+    PRINT "BTN2: +0.025V / LONG: -0.100V" ON tft
+  ELSE IF uiMode == 2 THEN
+    DRAW ROUND RECT ON tft AT (12, 48) SIZE (216, 130) RADIUS 4 COLOR CYBER_PANEL
+    SET tft TEXT COLOR TO CYBER_CYAN
+    SET tft TEXT SIZE TO 1
+    SET tft CURSOR TO (20, 56)
+    PRINT "REAL-TIME SPECTRUM SCOPE" ON tft
+
+    DRAW ROUND RECT ON tft AT (12, 188) SIZE (216, 78) RADIUS 4 COLOR CYBER_PANEL
+    SET tft TEXT COLOR TO CYBER_MUTED
+    SET tft CURSOR TO (20, 196)
+    PRINT "FORENSIC SPIKE COUNTER" ON tft
+
+    SET tft TEXT COLOR TO CYBER_CYAN
+    SET tft CURSOR TO (14, 292)
+    PRINT "HUD ACTIVE // AUTO-RESET" ON tft
+  ELSE IF uiMode == 3 THEN
+    DRAW ROUND RECT ON tft AT (12, 48) SIZE (216, 110) RADIUS 4 COLOR CYBER_PANEL
+    SET tft TEXT COLOR TO CYBER_CYAN
+    SET tft TEXT SIZE TO 1
+    SET tft CURSOR TO (20, 56)
+    PRINT "ACOUSTIC SIGNAL DETECTOR" ON tft
+
+    DRAW ROUND RECT ON tft AT (12, 168) SIZE (216, 98) RADIUS 4 COLOR CYBER_PANEL
+    SET tft TEXT COLOR TO CYBER_MUTED
+    SET tft CURSOR TO (20, 176)
+    PRINT "PULSE FREQUENCY METRIC" ON tft
+
+    SET tft TEXT COLOR TO CYBER_CYAN
+    SET tft CURSOR TO (14, 292)
+    PRINT "ACOUSTIC PULSE TRACKER" ON tft
+  ELSE
+    DRAW ROUND RECT ON tft AT (12, 48) SIZE (216, 110) RADIUS 4 COLOR CYBER_PANEL
+    SET tft TEXT COLOR TO CYBER_CYAN
+    SET tft TEXT SIZE TO 1
+    SET tft CURSOR TO (20, 56)
+    PRINT "2.4GHz PROXIMITY GATE" ON tft
+
+    DRAW ROUND RECT ON tft AT (12, 168) SIZE (216, 98) RADIUS 4 COLOR CYBER_PANEL
+    SET tft TEXT COLOR TO CYBER_MUTED
+    SET tft CURSOR TO (20, 176)
+    PRINT "RSSI THRESHOLD METRICS" ON tft
+
+    SET tft TEXT COLOR TO CYBER_CYAN
+    SET tft CURSOR TO (14, 292)
+    PRINT "MODE 4 // PROMISCUOUS SNIFFER" ON tft
+  END IF
+END FUNCTION
+
+FUNCTION updateDashboardUI(rawAdc, voltage)
+  IF alertActiveState != lastRenderedAlertState THEN
+    SET lastRenderedAlertState = alertActiveState
+    CALL drawHudFrame(alertActiveState)
+
+    IF uiMode == 0 OR uiMode == 4 THEN
+      IF alertActiveState THEN
+        SET badgeColor = CYBER_ALERT
+      ELSE
+        SET badgeColor = CYBER_PANEL
+      END IF
+      FILL ROUND RECT ON tft AT (14, 234) SIZE (212, 22) RADIUS 3 COLOR badgeColor
+
+      SET tft TEXT SIZE TO 1
+      SET tft TEXT COLOR TO CYBER_WHITE
+      IF alertActiveState THEN
+        SET tft CURSOR TO (44, 241)
+        IF uiMode == 4 THEN
+          PRINT "! TARGET IN RANGE !" ON tft
+        ELSE
+          PRINT "! RF SIGNAL DETECTED !" ON tft
+        END IF
+      ELSE
+        SET tft CURSOR TO (102, 241)
+        PRINT "NOMINAL" ON tft
+      END IF
+    END IF
+  END IF
+
+  IF uiMode == 0 THEN
+    SET barMaxWidth = 200
+    SET currentBarWidth = CAST_TO_INT((voltage / 3.3) * barMaxWidth)
+    IF currentBarWidth > barMaxWidth THEN
+      SET currentBarWidth = barMaxWidth
+    END IF
+    IF currentBarWidth < 0 THEN
+      SET currentBarWidth = 0
+    END IF
+
+    IF currentBarWidth != lastDrawnBarWidth THEN
+      SET lastDrawnBarWidth = currentBarWidth
+      FILL RECT ON tft AT (20, 78) SIZE (barMaxWidth, 28) COLOR CYBER_BLACK
+      IF voltage <= burstThreshold THEN
+        SET barColor = CYBER_ALERT
+      ELSE
+        SET barColor = CYBER_CYAN
+      END IF
+      FILL RECT ON tft AT (20, 78) SIZE (currentBarWidth, 28) COLOR barColor
+
+      SET threshX = 20 + CAST_TO_INT((burstThreshold / 3.3) * 200.0)
+      IF threshX > 218 THEN
+        SET threshX = 218
+      END IF
+      FILL RECT ON tft AT (threshX - 1, 78) SIZE (3, 28) COLOR CYBER_ORANGE
+    END IF
+
+    SET tft TEXT SIZE TO 3
+    SET tft TEXT COLOR TO CYBER_CYAN WITH BACKGROUND CYBER_BLACK
+    SET tft CURSOR TO (20, 158)
+    PRINT FORMAT(voltage, 3 DECIMALS) ON tft
+    PRINT " V  " ON tft
+  ELSE IF uiMode == 1 THEN
+    SET tft TEXT SIZE TO 2
+    SET tft TEXT COLOR TO CYBER_CYAN WITH BACKGROUND CYBER_BLACK
+    SET tft CURSOR TO (20, 78)
+    PRINT FORMAT(voltage, 4 DECIMALS) ON tft
+    PRINT " V  " ON tft
+
+    IF alertActiveState THEN
+      SET tft TEXT COLOR TO CYBER_ALERT WITH BACKGROUND CYBER_BLACK
+    ELSE
+      SET tft TEXT COLOR TO CYBER_WHITE WITH BACKGROUND CYBER_BLACK
+    END IF
+    SET tft CURSOR TO (20, 146)
+    PRINT FORMAT(peakLowestVoltage, 4 DECIMALS) ON tft
+    PRINT " V  " ON tft
+
+    SET tft TEXT SIZE TO 1
+    SET tft TEXT COLOR TO CYBER_CYAN WITH BACKGROUND CYBER_BLACK
+    SET tft CURSOR TO (20, 218)
+    PRINT "THR: " ON tft
+    PRINT FORMAT(burstThreshold, 3 DECIMALS) ON tft
+    PRINT "V" ON tft
+
+    SET tft CURSOR TO (20, 240)
+    SET tft TEXT COLOR TO CYBER_ORANGE WITH BACKGROUND CYBER_BLACK
+    PRINT "BURST FILTER: [ " ON tft
+    PRINT requiredBursts ON tft
+    PRINT " / 5 CHECKS ]" ON tft
+  ELSE IF uiMode == 2 THEN
+    FILL RECT ON tft AT (16, 68) SIZE (208, 108) COLOR CYBER_BLACK
+
+    DRAW HORIZONTAL LINE ON tft AT (16, 102) LENGTH 208 COLOR CYBER_GRID
+    DRAW HORIZONTAL LINE ON tft AT (16, 138) LENGTH 208 COLOR CYBER_GRID
+
+    SET scopeThreshY = 172 - CAST_TO_INT((burstThreshold / 3.3) * 96.0)
+    IF scopeThreshY >= 68 AND scopeThreshY <= 175 THEN
+      DRAW HORIZONTAL LINE ON tft AT (16, scopeThreshY) LENGTH 208 COLOR CYBER_ORANGE
+      DRAW HORIZONTAL LINE ON tft AT (16, scopeThreshY + 1) LENGTH 208 COLOR CYBER_ORANGE
+    END IF
+
+    FOR i = 0 TO scopeWidth - 2
+      SET idx1 = (scopeIndex + i) MOD scopeWidth
+      SET idx2 = (scopeIndex + i + 1) MOD scopeWidth
+
+      SET v1 = scopeHistory[idx1]
+      SET v2 = scopeHistory[idx2]
+      IF v1 > 3.3 THEN
+        SET v1 = 3.3
+      END IF
+      IF v1 < 0.0 THEN
+        SET v1 = 0.0
+      END IF
+      IF v2 > 3.3 THEN
+        SET v2 = 3.3
+      END IF
+      IF v2 < 0.0 THEN
+        SET v2 = 0.0
+      END IF
+
+      SET py1 = 172 - CAST_TO_INT((v1 / 3.3) * 96.0)
+      SET py2 = 172 - CAST_TO_INT((v2 / 3.3) * 96.0)
+      SET px1 = 24 + i
+      SET px2 = 25 + i
+
+      IF (v1 <= burstThreshold) OR (v2 <= burstThreshold) THEN
+        SET traceColor = CYBER_ALERT
+      ELSE
+        SET traceColor = CYBER_CYAN
+      END IF
+      DRAW LINE ON tft FROM (px1, py1) TO (px2, py2) COLOR traceColor
+    END FOR
+
+    SET tft TEXT SIZE TO 3
+    IF alertActiveState THEN
+      SET tft TEXT COLOR TO CYBER_ALERT WITH BACKGROUND CYBER_BLACK
+    ELSE
+      SET tft TEXT COLOR TO CYBER_CYAN WITH BACKGROUND CYBER_BLACK
+    END IF
+    SET tft CURSOR TO (20, 216)
+    PRINT totalSpikeCount ON tft
+    PRINT "   " ON tft
+
+    SET tft TEXT SIZE TO 1
+    SET tft TEXT COLOR TO CYBER_WHITE WITH BACKGROUND CYBER_BLACK
+    SET tft CURSOR TO (120, 228)
+    PRINT "THR: " ON tft
+    PRINT FORMAT(burstThreshold, 3 DECIMALS) ON tft
+    PRINT "V" ON tft
+  ELSE IF uiMode == 3 THEN
+    FILL RECT ON tft AT (16, 70) SIZE (208, 84) COLOR CYBER_BLACK
+    FILL RECT ON tft AT (16, 184) SIZE (208, 76) COLOR CYBER_BLACK
+
+    SET tft TEXT SIZE TO 2
+    IF voltage <= burstThreshold THEN
+      SET tft TEXT COLOR TO CYBER_ALERT WITH BACKGROUND CYBER_BLACK
+    ELSE
+      SET tft TEXT COLOR TO CYBER_CYAN WITH BACKGROUND CYBER_BLACK
+    END IF
+    SET tft CURSOR TO (20, 84)
+    IF voltage <= burstThreshold THEN
+      PRINT "SIGNAL LOCKED" ON tft
+    ELSE IF voltage < 2.5 THEN
+      PRINT "PROXIMITY SCAN" ON tft
+    ELSE
+      PRINT "BACKGROUND NOM" ON tft
+    END IF
+
+    SET tft TEXT SIZE TO 1
+    SET tft TEXT COLOR TO CYBER_WHITE WITH BACKGROUND CYBER_BLACK
+    SET tft CURSOR TO (20, 118)
+    PRINT "VOLTAGE: " ON tft
+    PRINT FORMAT(voltage, 3 DECIMALS) ON tft
+    PRINT " V" ON tft
+
+    SET tft TEXT SIZE TO 2
+    SET tft TEXT COLOR TO CYBER_CYAN WITH BACKGROUND CYBER_BLACK
+    SET tft CURSOR TO (20, 198)
+    IF voltage <= burstThreshold THEN
+      PRINT "RATE: MAX >>" ON tft
+    ELSE
+      PRINT "RATE: DYNAMIC" ON tft
+    END IF
+
+    SET tft TEXT SIZE TO 1
+    SET tft TEXT COLOR TO CYBER_MUTED WITH BACKGROUND CYBER_BLACK
+    SET tft CURSOR TO (20, 230)
+    PRINT "THRESHOLD: " ON tft
+    PRINT FORMAT(burstThreshold, 3 DECIMALS) ON tft
+    PRINT " V" ON tft
+  ELSE
+    FILL RECT ON tft AT (16, 70) SIZE (208, 84) COLOR CYBER_BLACK
+    FILL RECT ON tft AT (16, 184) SIZE (208, 76) COLOR CYBER_BLACK
+
+    SET tft TEXT SIZE TO 2
+    IF alertActiveState THEN
+      SET tft TEXT COLOR TO CYBER_ALERT WITH BACKGROUND CYBER_BLACK
+    ELSE
+      SET tft TEXT COLOR TO CYBER_CYAN WITH BACKGROUND CYBER_BLACK
+    END IF
+    SET tft CURSOR TO (20, 84)
+    IF alertActiveState THEN
+      PRINT "TARGET IN RANGE" ON tft
+    ELSE
+      PRINT "SCANNING 2.4GHz" ON tft
+    END IF
+
+    SET tft TEXT SIZE TO 1
+    SET tft TEXT COLOR TO CYBER_WHITE WITH BACKGROUND CYBER_BLACK
+    SET tft CURSOR TO (20, 118)
+    PRINT "PEAK RSSI: " ON tft
+    PRINT lastDetectedRssi ON tft
+    PRINT " dBm" ON tft
+
+    SET tft TEXT SIZE TO 2
+    SET tft TEXT COLOR TO CYBER_CYAN WITH BACKGROUND CYBER_BLACK
+    SET tft CURSOR TO (20, 198)
+    PRINT "HITS: " ON tft
+    PRINT detectedMacCount ON tft
+
+    SET tft TEXT SIZE TO 1
+    SET tft TEXT COLOR TO CYBER_MUTED WITH BACKGROUND CYBER_BLACK
+    SET tft CURSOR TO (20, 230)
+    PRINT "GATE: >= -48 dBm (~: 1.5m)" ON tft
+  END IF
+END FUNCTION
